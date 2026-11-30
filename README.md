@@ -47,7 +47,12 @@ Exports the active 3D view to glTF 2.0 binary (`.glb`).
 
 * PBR materials, textures, transparency, glossiness and metallic;
 * respects section box, hidden elements and phases;
-* geometry is written by a built-in glTF writer - no external libraries.
+* geometry is written by a built-in glTF writer - no external libraries;
+* units are chosen before export: the Revit project units or meters,
+  millimeters, centimeters, feet or inches; the last choice is remembered;
+* the unit conversion is baked into the vertices (no scaling node), so tools
+  that ignore node transforms still measure the model correctly;
+* the summary reports the export units and the model extents.
 
 ### Hot Loader - `IvanTools.HotLoader` / `IvanTools.HotLoaderRerun`
 

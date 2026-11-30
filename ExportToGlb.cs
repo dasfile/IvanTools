@@ -14,10 +14,13 @@
 //     This is documented behavior and an export speed-up, not a bug.
 //   - Section Box, hidden categories/elements and phases are handled by Revit:
 //     exactly what is visible in the view gets exported.
-//   - Axes: vertices stay in Revit feet; the "Z-up, feet" -> "Y-up, meters"
-//     conversion is a matrix on the root BasisTransform node:
-//         p' = (0.3048*x, 0.3048*z, -0.3048*y)
-//     Determinant +1 => triangle winding order is NOT inverted.
+//   - Units and axes: Revit works in feet with Z-up, glTF expects meters with
+//     Y-up. The unit is chosen in the command dialog (project units or a fixed
+//     unit) and baked into every vertex and normal while the polymesh is read:
+//         p' = (k*x, k*z, -k*y),  k = feet -> selected unit
+//     The node tree carries no scale or rotation: tools that ignore node
+//     transforms still measure the model correctly. Determinant +1 => the
+//     triangle winding order is NOT inverted.
 //   - UV: V' = -V (not 1-V: otherwise tiling breaks for UV outside [0..1]).
 //     The UV range is not defined in the Revit documentation, so the plugin
 //     writes a debug log %TEMP%\ExportToGlb_uv.log (first 30 polymeshes) -
@@ -49,6 +52,7 @@ using Autodesk.Revit.Attributes;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Visual;
 using Autodesk.Revit.UI;
+using WinForms = System.Windows.Forms;
 
 namespace IvanTools
 {
@@ -80,6 +84,22 @@ namespace IvanTools
                 return Result.Cancelled;
             }
 
+            // Export units: the Revit project units or a fixed unit from the dialog
+            GlbUnits projectUnits = GlbUnits.FromProject(doc);
+            string savedUnitId;
+            bool savedUseProjectUnits = GlbSettings.LoadUseProjectUnits(out savedUnitId);
+            GlbUnits units;
+            using (GlbUnitsDialog unitsDialog = new GlbUnitsDialog(projectUnits, savedUseProjectUnits, savedUnitId))
+            {
+                if (unitsDialog.ShowDialog() != WinForms.DialogResult.OK)
+                    return Result.Cancelled;
+
+                units = unitsDialog.UseProjectUnits
+                    ? projectUnits
+                    : GlbUnits.FromId(unitsDialog.SelectedUnitId);
+            }
+            GlbSettings.Save(units.IsFromProject, units.Id);
+
             string fileName = Sanitize(Path.GetFileName(doc.Title + "_" + view3d.Name)) + ".glb";
             string path;
             using (System.Windows.Forms.SaveFileDialog dlg = new System.Windows.Forms.SaveFileDialog())
@@ -98,7 +118,7 @@ namespace IvanTools
             GlbExportContext ctx = null;
             try
             {
-                ctx = new GlbExportContext(doc, view3d);
+                ctx = new GlbExportContext(doc, view3d, units);
                 using (CustomExporter exporter = new CustomExporter(doc, ctx))
                 {
                     exporter.IncludeGeometricObjects = false;
@@ -141,6 +161,25 @@ namespace IvanTools
             sb.AppendLine("Size: " + (size / 1024.0 / 1024.0).ToString("0.00", CultureInfo.InvariantCulture) +
                 " MB (" + size.ToString() + " bytes)");
             sb.AppendLine("Time: " + seconds.ToString("0.0", CultureInfo.InvariantCulture) + " s");
+            sb.AppendLine("Units: " + scene.UnitsLabel + " (" + scene.UnitsSource + ")");
+            string unitsLine = "  1 glTF unit = 1 " + scene.UnitsSymbol;
+            if (Math.Abs(scene.UnitsFeetToUnit - 1.0) > 1e-9)
+                unitsLine += ", 1 ft = " +
+                    scene.UnitsFeetToUnit.ToString("0.######", CultureInfo.InvariantCulture) +
+                    " " + scene.UnitsSymbol;
+            sb.AppendLine(unitsLine);
+            double sizeX, sizeY, sizeZ;
+            scene.GetExtents(out sizeX, out sizeY, out sizeZ);
+            sb.AppendLine("Extents X x Y x Z: " +
+                sizeX.ToString("0.###", CultureInfo.InvariantCulture) + " x " +
+                sizeY.ToString("0.###", CultureInfo.InvariantCulture) + " x " +
+                sizeZ.ToString("0.###", CultureInfo.InvariantCulture) + " " + scene.UnitsSymbol);
+            if (!string.Equals(scene.UnitsId, "meters", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.AppendLine();
+                sb.AppendLine("Note: glTF assumes meters; in a spec-compliant viewer this model is " +
+                    scene.UnitsPerMeter.ToString("0.###", CultureInfo.InvariantCulture) + "x larger.");
+            }
             sb.AppendLine();
             sb.AppendLine("Elements: " + scene.ElementCount.ToString() +
                 " (without geometry: " + scene.ElementsWithoutGeometry.ToString() + ")");
@@ -192,15 +231,450 @@ namespace IvanTools
         }
     }
     // =========================================================================
+    // Units of the exported geometry
+    // =========================================================================
+    // The factor is baked into every vertex and normal (see GetVertexIndex), so
+    // the file never needs a scaling node. glTF 2.0 assumes meters; the other
+    // options are for pipelines that expect a different unit and are recorded in
+    // the summary and in asset.extras.
+    internal sealed class GlbUnits
+    {
+        // Order used by the units dialog
+        internal static readonly string[] Ids =
+        {
+            "meters", "millimeters", "centimeters", "feet", "inches"
+        };
+
+        public readonly string Id;
+        public readonly string Label;
+        public readonly string Symbol;
+        public readonly double FeetToUnit;
+        public readonly bool IsFromProject;
+        public readonly bool ProjectFallback;
+
+        private GlbUnits(string id, string label, string symbol,
+            double feetToUnit, bool fromProject, bool projectFallback)
+        {
+            Id = id;
+            Label = label;
+            Symbol = symbol;
+            FeetToUnit = feetToUnit;
+            IsFromProject = fromProject;
+            ProjectFallback = projectFallback;
+        }
+
+        public double UnitsPerMeter
+        {
+            get { return FeetToUnit / GlbExportContext.FeetToMeters; }
+        }
+
+        public bool IsMeters
+        {
+            get { return string.Equals(Id, "meters", StringComparison.OrdinalIgnoreCase); }
+        }
+
+        internal static GlbUnits FromId(string id)
+        {
+            if (string.Equals(id, "millimeters", StringComparison.OrdinalIgnoreCase))
+                return Create(UnitTypeId.Millimeters, "millimeters", "mm");
+            if (string.Equals(id, "centimeters", StringComparison.OrdinalIgnoreCase))
+                return Create(UnitTypeId.Centimeters, "centimeters", "cm");
+            if (string.Equals(id, "feet", StringComparison.OrdinalIgnoreCase))
+                return Create(UnitTypeId.Feet, "feet", "ft");
+            if (string.Equals(id, "inches", StringComparison.OrdinalIgnoreCase))
+                return Create(UnitTypeId.Inches, "inches", "in");
+            return Create(UnitTypeId.Meters, "meters", "m");
+        }
+        internal static GlbUnits FromProject(Document doc)
+        {
+            try
+            {
+                Units units = doc.GetUnits();
+                FormatOptions options = units.GetFormatOptions(SpecTypeId.Length);
+                if (!options.UseDefault)
+                {
+                    ForgeTypeId unitTypeId = options.GetUnitTypeId();
+                    if (unitTypeId != null && UnitUtils.IsValidUnit(SpecTypeId.Length, unitTypeId))
+                    {
+                        double factor = UnitUtils.ConvertFromInternalUnits(1.0, unitTypeId);
+                        string id = IdFor(unitTypeId);
+                        return new GlbUnits(id, LabelFor(unitTypeId, id),
+                            SymbolFor(id), factor, true, false);
+                    }
+                }
+            }
+            catch
+            {
+                // custom or unsupported project units fall through to meters
+            }
+
+            GlbUnits fallback = FromId("meters");
+            return new GlbUnits(fallback.Id, fallback.Label, fallback.Symbol,
+                fallback.FeetToUnit, true, true);
+        }
+
+        internal static string LabelForId(string id)
+        {
+            return FromId(id).Label;
+        }
+
+        private static GlbUnits Create(ForgeTypeId unitTypeId, string id, string symbol)
+        {
+            double factor;
+            try
+            {
+                factor = UnitUtils.ConvertFromInternalUnits(1.0, unitTypeId);
+            }
+            catch
+            {
+                factor = 1.0;
+            }
+            return new GlbUnits(id, LabelFor(unitTypeId, id), symbol, factor, false, false);
+        }
+
+        private static string LabelFor(ForgeTypeId unitTypeId, string fallback)
+        {
+            try
+            {
+                string label = LabelUtils.GetLabelForUnit(unitTypeId);
+                if (!string.IsNullOrEmpty(label))
+                    return label;
+            }
+            catch
+            {
+            }
+            return fallback;
+        }
+
+        private static string IdFor(ForgeTypeId unitTypeId)
+        {
+            if (Same(unitTypeId, UnitTypeId.Millimeters)) return "millimeters";
+            if (Same(unitTypeId, UnitTypeId.Centimeters)) return "centimeters";
+            if (Same(unitTypeId, UnitTypeId.Feet)) return "feet";
+            if (Same(unitTypeId, UnitTypeId.Inches)) return "inches";
+            if (Same(unitTypeId, UnitTypeId.Meters)) return "meters";
+            try
+            {
+                string catalog = UnitUtils.GetTypeCatalogStringForUnit(unitTypeId);
+                if (!string.IsNullOrEmpty(catalog))
+                    return catalog.ToLowerInvariant();
+            }
+            catch
+            {
+            }
+            return "meters";
+        }
+
+        private static string SymbolFor(string id)
+        {
+            if (id == "meters") return "m";
+            if (id == "millimeters") return "mm";
+            if (id == "centimeters") return "cm";
+            if (id == "feet") return "ft";
+            if (id == "inches") return "in";
+            return id;
+        }
+
+        private static bool Same(ForgeTypeId left, ForgeTypeId right)
+        {
+            try
+            {
+                return string.Equals(left.TypeId, right.TypeId, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+    // =========================================================================
+    // Last choice of the units dialog: %APPDATA%\IvanTools\ExportToGlb.ini
+    // =========================================================================
+    internal static class GlbSettings
+    {
+        private static string FolderPath
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "IvanTools");
+            }
+        }
+
+        private static string FilePath
+        {
+            get { return Path.Combine(FolderPath, "ExportToGlb.ini"); }
+        }
+
+        internal static bool LoadUseProjectUnits(out string unitId)
+        {
+            unitId = "meters";
+            bool useProjectUnits = true;
+            try
+            {
+                string path = FilePath;
+                if (!File.Exists(path))
+                    return useProjectUnits;
+
+                string[] lines = File.ReadAllLines(path);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    int separator = line.IndexOf('=');
+                    if (separator <= 0)
+                        continue;
+
+                    string key = line.Substring(0, separator).Trim();
+                    string value = line.Substring(separator + 1).Trim();
+                    if (string.Equals(key, "use_project_units", StringComparison.OrdinalIgnoreCase))
+                        useProjectUnits = value != "0";
+                    else if (string.Equals(key, "unit", StringComparison.OrdinalIgnoreCase) && value.Length > 0)
+                        unitId = value.ToLowerInvariant();
+                }
+            }
+            catch
+            {
+                // a broken settings file must not block the export
+            }
+            return useProjectUnits;
+        }
+
+        internal static void Save(bool useProjectUnits, string unitId)
+        {
+            try
+            {
+                Directory.CreateDirectory(FolderPath);
+                File.WriteAllText(FilePath,
+                    "use_project_units=" + (useProjectUnits ? "1" : "0") + Environment.NewLine +
+                    "unit=" + unitId + Environment.NewLine);
+            }
+            catch
+            {
+                // saving the preference is optional
+            }
+        }
+    }
+    // =========================================================================
+    // Units dialog (shown before the file dialog)
+    // =========================================================================
+    internal sealed class GlbUnitsDialog : WinForms.Form
+    {
+        private readonly GlbUnits _projectUnits;
+        private readonly WinForms.CheckBox _project;
+        private readonly WinForms.ComboBox _units;
+        private readonly WinForms.Label _preview;
+        private readonly WinForms.Label _note;
+        private readonly WinForms.Button _ok;
+        private readonly WinForms.Button _cancel;
+        private int _manualIndex;
+        private bool _updating;
+
+        public bool UseProjectUnits
+        {
+            get { return _project.Checked; }
+        }
+
+        public string SelectedUnitId
+        {
+            get
+            {
+                int index = _units.SelectedIndex;
+                if (index < 0 || index >= GlbUnits.Ids.Length)
+                    return "meters";
+                return GlbUnits.Ids[index];
+            }
+        }
+
+        public GlbUnitsDialog(GlbUnits projectUnits, bool useProjectUnits, string unitId)
+        {
+            _projectUnits = projectUnits;
+
+            Text = "IvanTools - Export to GLB: units";
+            FormBorderStyle = WinForms.FormBorderStyle.FixedDialog;
+            StartPosition = WinForms.FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            Width = 480;
+            Height = 272;
+
+            _project = new WinForms.CheckBox();
+            _project.Text = "Use units from the Revit project: " + projectUnits.Label;
+            _project.Left = 12;
+            _project.Top = 12;
+            _project.Width = 444;
+            _project.Height = 24;
+            _project.Checked = useProjectUnits;
+            _project.CheckedChanged += OnProjectChanged;
+            Controls.Add(_project);
+
+            _units = new WinForms.ComboBox();
+            _units.DropDownStyle = WinForms.ComboBoxStyle.DropDownList;
+            _units.Left = 32;
+            _units.Top = 44;
+            _units.Width = 220;
+            for (int i = 0; i < GlbUnits.Ids.Length; i++)
+                _units.Items.Add(GlbUnits.LabelForId(GlbUnits.Ids[i]));
+            int selected = 0;
+            for (int i = 0; i < GlbUnits.Ids.Length; i++)
+            {
+                if (string.Equals(GlbUnits.Ids[i], unitId, StringComparison.OrdinalIgnoreCase))
+                    selected = i;
+            }
+            _units.SelectedIndex = selected;
+            _manualIndex = selected;
+            _units.SelectedIndexChanged += OnUnitChanged;
+            Controls.Add(_units);
+            _preview = new WinForms.Label();
+            _preview.AutoSize = false;
+            _preview.Left = 12;
+            _preview.Top = 82;
+            _preview.Width = 444;
+            _preview.Height = 20;
+            Controls.Add(_preview);
+
+            _note = new WinForms.Label();
+            _note.AutoSize = false;
+            _note.Left = 12;
+            _note.Top = 108;
+            _note.Width = 444;
+            _note.Height = 80;
+            Controls.Add(_note);
+
+            _ok = new WinForms.Button();
+            _ok.Text = "Export";
+            _ok.DialogResult = WinForms.DialogResult.OK;
+            _ok.Left = 296;
+            _ok.Top = 196;
+            _ok.Width = 76;
+            _ok.Height = 28;
+            Controls.Add(_ok);
+
+            _cancel = new WinForms.Button();
+            _cancel.Text = "Cancel";
+            _cancel.DialogResult = WinForms.DialogResult.Cancel;
+            _cancel.Left = 380;
+            _cancel.Top = 196;
+            _cancel.Width = 76;
+            _cancel.Height = 28;
+            Controls.Add(_cancel);
+
+            AcceptButton = _ok;
+            CancelButton = _cancel;
+
+            UpdateState();
+        }
+
+        private void OnProjectChanged(object sender, EventArgs e)
+        {
+            UpdateState();
+        }
+
+        private void OnUnitChanged(object sender, EventArgs e)
+        {
+            if (_updating || _project.Checked)
+                return;
+            _manualIndex = _units.SelectedIndex;
+            UpdateState();
+        }
+
+        private void UpdateState()
+        {
+            _units.Enabled = !_project.Checked;
+            if (_project.Checked)
+            {
+                // show the project unit in the disabled list instead of the manual choice
+                _updating = true;
+                _units.SelectedIndex = IndexOfId(_projectUnits.Id);
+                _updating = false;
+            }
+            else if (_units.SelectedIndex != _manualIndex)
+            {
+                _updating = true;
+                _units.SelectedIndex = _manualIndex;
+                _updating = false;
+            }
+
+            GlbUnits units = _project.Checked ? _projectUnits : GlbUnits.FromId(SelectedUnitId);
+
+            _preview.Text = "1 glTF unit = 1 " + units.Symbol +
+                ";  1 ft = " + units.FeetToUnit.ToString("0.######", CultureInfo.InvariantCulture) +
+                " " + units.Symbol;
+
+            if (units.IsMeters)
+            {
+                _note.Text = "glTF 2.0 assumes meters: the export matches the standard.";
+            }
+            else
+            {
+                string note = "glTF 2.0 assumes meters. In a spec-compliant viewer this model will be " +
+                    units.UnitsPerMeter.ToString("0.###", CultureInfo.InvariantCulture) +
+                    "x larger; the unit is recorded in asset.extras and in the summary.";
+                if (_project.Checked && _projectUnits.ProjectFallback)
+                    note = "Project units are custom or unsupported: meters are used." +
+                        Environment.NewLine + note;
+                _note.Text = note;
+            }
+
+            FitToContent();
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            UpdateState();
+        }
+
+        // The warning wraps differently at 100 % / 125 % / 150 % DPI and in other
+        // UI languages, so the height is measured instead of hard-coded.
+        private void FitToContent()
+        {
+            int width = _note.Width;
+            if (width <= 0)
+                width = 444;
+
+            int measured = WinForms.TextRenderer.MeasureText(_note.Text, _note.Font,
+                new System.Drawing.Size(width, int.MaxValue),
+                WinForms.TextFormatFlags.WordBreak).Height;
+            if (measured < 20)
+                measured = 20;
+            _note.Height = measured;
+
+            int top = _note.Top + measured + 12;
+            _ok.Top = top;
+            _cancel.Top = top;
+
+            if (IsHandleCreated)
+            {
+                int frame = Height - ClientSize.Height;
+                int wanted = top + _ok.Height + frame + 12;
+                if (Height != wanted)
+                    Height = wanted;
+            }
+        }
+
+        private static int IndexOfId(string id)
+        {
+            for (int i = 0; i < GlbUnits.Ids.Length; i++)
+            {
+                if (string.Equals(GlbUnits.Ids[i], id, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return -1;
+        }
+    }
+    // =========================================================================
     // IExportContext: walking the Revit scene
     // =========================================================================
     internal sealed class GlbExportContext : IExportContext
     {
-        // Revit feet to meters (glTF units)
+        // Revit feet to meters (the glTF standard unit)
         internal const double FeetToMeters = 0.3048;
 
         private readonly Document _doc;
         private readonly View3D _view;
+        private readonly GlbUnits _units;
         private readonly GlbScene _scene = new GlbScene();
         private readonly MaterialLibrary _materials;
         private readonly List<Transform> _transforms = new List<Transform>();
@@ -212,10 +686,11 @@ namespace IvanTools
         private int _uvProbeCount;
         private bool _canceled = false;
 
-        public GlbExportContext(Document doc, View3D view)
+        public GlbExportContext(Document doc, View3D view, GlbUnits units)
         {
             _doc = doc;
             _view = view;
+            _units = units;
             _materials = new MaterialLibrary(_scene);
         }
 
@@ -249,17 +724,20 @@ namespace IvanTools
             _elements.Clear();
             _nodePath.Clear();
 
-            // Root node: feet -> meters and Z-up -> Y-up in a single matrix.
-            // glTF stores matrices column-major; determinant = +1 (winding is unchanged).
-            float h = (float)FeetToMeters;
+            _scene.UnitsLabel = _units.Label;
+            _scene.UnitsId = _units.Id;
+            _scene.UnitsSymbol = _units.Symbol;
+            _scene.UnitsFeetToUnit = _units.FeetToUnit;
+            _scene.UnitsPerMeter = _units.UnitsPerMeter;
+            _scene.UnitsSource = _units.IsFromProject
+                ? (_units.ProjectFallback ? "project units are custom, meters used" : "project units")
+                : "selected";
+
+            // Root group node: geometry is already converted to the selected unit
+            // and Y-up while it is read (see GetVertexIndex), so the node tree
+            // carries no scale or rotation. Keeping the named group preserves the
+            // hierarchy written by earlier versions.
             GlbNode basis = new GlbNode("BasisTransform");
-            basis.Matrix = new float[]
-            {
-                h, 0f, 0f, 0f,
-                0f, 0f, -h, 0f,
-                0f, h, 0f, 0f,
-                0f, 0f, 0f, 1f
-            };
             _scene.Roots.Add(basis);
             _nodePath.Add(basis);
 
@@ -548,7 +1026,7 @@ namespace IvanTools
             }
         }
         // One primitive vertex per unique combination of (point, normal, UV)
-        private static int GetVertexIndex(
+        private int GetVertexIndex(
             GlbPrimitive prim,
             GlbMaterial material,
             Dictionary<long, int> vertexMap,
@@ -595,17 +1073,22 @@ namespace IvanTools
             if (vertexMap.TryGetValue(key, out existing))
                 return existing;
 
+            // Revit gives feet with Z-up; the export uses the selected unit with
+            // Y-up. The conversion is baked per vertex, so the accessor data, its
+            // min/max bounds and the world result are all in the same unit; no
+            // node transform is needed for scale or orientation.
+            double s = _units.FeetToUnit;
             XYZ p = xf.OfPoint(node.GetPoint(pointIndex));
-            prim.Positions.Add((float)p.X);
-            prim.Positions.Add((float)p.Y);
-            prim.Positions.Add((float)p.Z);
+            prim.Positions.Add((float)(s * p.X));
+            prim.Positions.Add((float)(s * p.Z));
+            prim.Positions.Add((float)(-s * p.Y));
 
             if (normalIndex >= 0)
             {
                 XYZ n = xf.OfVector(node.GetNormal(normalIndex)).Normalize();
                 prim.Normals.Add((float)n.X);
-                prim.Normals.Add((float)n.Y);
                 prim.Normals.Add((float)n.Z);
+                prim.Normals.Add((float)(-n.Y));
             }
             else
             {
@@ -1304,6 +1787,14 @@ namespace IvanTools
     internal sealed class GlbScene
     {
         public string Name = "";
+
+        // Export unit (asset.extras) and the values used by the summary
+        public string UnitsLabel = "Meters";
+        public string UnitsId = "meters";
+        public string UnitsSymbol = "m";
+        public string UnitsSource = "glTF standard";
+        public double UnitsFeetToUnit = 1.0;
+        public double UnitsPerMeter = 1.0;
         public readonly List<GlbNode> Roots = new List<GlbNode>();
         public readonly List<GlbMesh> Meshes = new List<GlbMesh>();
         public readonly List<GlbMaterial> Materials = new List<GlbMaterial>();
@@ -1336,6 +1827,47 @@ namespace IvanTools
             return Meshes.Count - 1;
         }
 
+        // Bounding box of the written geometry (already in the export unit and Y-up).
+        // Used by the summary so the exported size can be verified against Revit.
+        public void GetExtents(out double sizeX, out double sizeY, out double sizeZ)
+        {
+            double minX = double.MaxValue, minY = double.MaxValue, minZ = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
+
+            for (int m = 0; m < Meshes.Count; m++)
+            {
+                GlbMesh mesh = Meshes[m];
+                for (int p = 0; p < mesh.Primitives.Count; p++)
+                {
+                    List<float> positions = mesh.Primitives[p].Positions;
+                    for (int i = 0; i + 2 < positions.Count; i += 3)
+                    {
+                        double x = positions[i];
+                        double y = positions[i + 1];
+                        double z = positions[i + 2];
+                        if (x < minX) minX = x;
+                        if (y < minY) minY = y;
+                        if (z < minZ) minZ = z;
+                        if (x > maxX) maxX = x;
+                        if (y > maxY) maxY = y;
+                        if (z > maxZ) maxZ = z;
+                    }
+                }
+            }
+
+            if (minX > maxX)
+            {
+                sizeX = 0;
+                sizeY = 0;
+                sizeZ = 0;
+                return;
+            }
+
+            sizeX = maxX - minX;
+            sizeY = maxY - minY;
+            sizeZ = maxZ - minZ;
+        }
+
         public void WriteTo(string path)
         {
             GlbWriter writer = new GlbWriter(this);
@@ -1346,7 +1878,6 @@ namespace IvanTools
     {
         public string Name;
         public int Mesh = -1;
-        public float[] Matrix;
         public readonly List<GlbNode> Children = new List<GlbNode>();
 
         public GlbNode(string name)
@@ -1752,7 +2283,10 @@ namespace IvanTools
                 NumberNodes(_scene.Roots[i], flat, indexByNode);
 
             StringBuilder json = new StringBuilder(64 * 1024);
-            json.Append("{\"asset\":{\"version\":\"2.0\",\"generator\":\"IvanTools ExportToGlb (Revit 2023)\"}");
+            json.Append("{\"asset\":{\"version\":\"2.0\",\"generator\":\"IvanTools ExportToGlb (Revit 2023)\"");
+            json.Append(",\"extras\":{\"units\":\"").Append(JsonEscape(_scene.UnitsId)).Append('"');
+            json.Append(",\"unitsPerMeter\":").Append(_scene.UnitsPerMeter.ToString("R", CultureInfo.InvariantCulture));
+            json.Append("}}");
             json.Append(",\"scene\":0");
 
             json.Append(",\"scenes\":[{\"name\":\"").Append(JsonEscape(_scene.Name)).Append("\",\"nodes\":[");
@@ -1818,17 +2352,6 @@ namespace IvanTools
         private static void AppendNodeJson(StringBuilder json, GlbNode node, Dictionary<GlbNode, int> indexByNode)
         {
             json.Append("{\"name\":\"").Append(JsonEscape(node.Name)).Append('"');
-
-            if (node.Matrix != null && node.Matrix.Length == 16)
-            {
-                json.Append(",\"matrix\":[");
-                for (int i = 0; i < 16; i++)
-                {
-                    if (i > 0) json.Append(',');
-                    json.Append(Float(node.Matrix[i]));
-                }
-                json.Append(']');
-            }
 
             if (node.Mesh >= 0)
                 json.Append(",\"mesh\":").Append(node.Mesh);

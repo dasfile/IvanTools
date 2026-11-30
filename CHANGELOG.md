@@ -3,6 +3,26 @@
 All notable changes to IvanTools are documented here.
 The format follows Keep a Changelog, and the project uses semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Export to GLB: a units dialog (Revit project units, meters, millimeters,
+  centimeters, feet or inches); the last choice is remembered in
+  %APPDATA%\IvanTools\ExportToGlb.ini, and the chosen unit is written to
+  asset.extras.
+- Export to GLB: the units dialog sizes itself to the wrapped warning text, so
+  the buttons are not clipped at 125 % / 150 % DPI; the unit list mirrors the
+  project unit while the checkbox is on.
+
+### Changed
+
+- Export to GLB: the feet-to-meters conversion is baked into the vertices and
+  normals instead of a scaling matrix on the root node; accessor bounds and
+  world coordinates now carry the same unit, so tools that ignore node
+  transforms measure the model correctly. The summary reports the export units
+  and the model extents.
+
 ## [1.0.0] - 2026-11-23
 
 ### Added
