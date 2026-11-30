@@ -10,7 +10,7 @@
 #   dist\IvanTools-<Version>.zip
 #
 # Examples:
-#   .\build.ps1                          # build 1.0.0 into dist\
+#   .\build.ps1                          # build 1.1.0 into dist\
 #   .\build.ps1 -Version 1.1.0           # build another version
 #   .\build.ps1 -Deploy                  # build and copy into ProgramData
 #
@@ -19,7 +19,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [string]$RevitDir = "C:\Program Files\Autodesk\Revit 2023",
     [switch]$Deploy,
     [string]$DeployRoot = "C:\ProgramData\Autodesk\Revit\Addins\2023"
